@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-gateway-otel"
+version = "0.1.0"
+description = "OpenAI-compatible LLM gateway with routing, fallbacks, daily budgets and OpenTelemetry GenAI traces and metrics"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+authors = [{ name = "Aditya Tripathi" }]
+dependencies = [
+  "starlette>=0.46", "httpx>=0.27", "uvicorn>=0.30", "pyyaml>=6.0",
+  "opentelemetry-sdk>=1.30", "opentelemetry-exporter-otlp-proto-http>=1.30",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+llm-gateway = "llm_gateway.__main__:main"
+
+[tool.setuptools]
+packages = ["llm_gateway"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]

@@ -1,0 +1,9 @@
+apiVersion: 1
+# Traces are viewed in the Jaeger UI (http://127.0.0.1:16686). Jaeger 2.23 serves its query API as v3 only,
+# which Grafana's Jaeger datasource does not use, so only Prometheus is provisioned here.
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    url: http://prometheus:9090
+    isDefault: true
