@@ -1,0 +1,35 @@
+# Copy to config.yaml and edit. This file holds no secret: provider keys come from environment
+# variables, client keys are stored as SHA-256 hashes (`llm-gateway hash-key`).
+service_name: llm-gateway-otel
+capture_content: false        # true records prompts and answers on spans: only for data you may store
+
+providers:
+  openai:
+    base_url: https://api.openai.com/v1
+    provider_name: openai
+    api_key_env: OPENAI_API_KEY
+  azure:                       # Azure OpenAI v1 endpoint; the model is your deployment name
+    base_url: https://YOUR-RESOURCE.openai.azure.com/openai/v1
+    provider_name: azure.ai.openai
+    api_key_env: AZURE_OPENAI_API_KEY
+  ollama:                      # local models: data stays on the machine
+    base_url: http://localhost:11434/v1
+    provider_name: ollama
+
+models:                        # the names clients ask for; each tries its targets in order
+  triage:
+    timeout_s: 30              # seconds to wait for the response to start before trying the next target
+    targets:
+      - provider: openai
+        model: gpt-5-mini
+        price: {input_per_mtok: 0.0, output_per_mtok: 0.0}   # set from your provider's current price list
+      - provider: ollama
+        model: qwen2.5:7b
+  local-only:
+    targets:
+      - {provider: ollama, model: qwen2.5:7b}
+
+clients:
+  - name: exception-desk
+    key_sha256: REPLACE_WITH_OUTPUT_OF_llm-gateway_hash-key
+    daily_budget_usd: 5.00     # requests get 429 after this much estimated spend per UTC day

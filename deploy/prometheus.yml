@@ -1,0 +1,8 @@
+# Metrics arrive from the gateway over OTLP (--web.enable-otlp-receiver); nothing is scraped.
+global:
+  scrape_interval: 15s
+otlp:
+  promote_resource_attributes: [service.name, service.version]
+storage:
+  tsdb:
+    out_of_order_time_window: 30m

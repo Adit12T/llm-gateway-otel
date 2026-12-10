@@ -1,0 +1,27 @@
+# Demo config: a mock OpenAI-compatible server (tests/fake_llm.py) stands in for real providers,
+# so the whole stack runs without an API key. The model name picks the mock's behaviour.
+service_name: llm-gateway-otel
+capture_content: false
+
+providers:
+  primary:
+    base_url: ${MOCK_LLM_URL:-http://127.0.0.1:9100/v1}
+    provider_name: openai
+  backup:
+    base_url: ${MOCK_LLM_URL:-http://127.0.0.1:9100/v1}
+    provider_name: ollama
+
+models:
+  triage:                      # primary fails with 500, the gateway falls back
+    timeout_s: 5
+    targets:
+      - {provider: primary, model: fail-500, price: {input_per_mtok: 1.0, output_per_mtok: 4.0}}
+      - {provider: backup, model: ok-local}
+  drafting:
+    targets:
+      - {provider: primary, model: ok-hosted, price: {input_per_mtok: 1.0, output_per_mtok: 4.0}}
+
+clients:
+  - name: exception-desk          # demo key: "demo-key"
+    key_sha256: c48a01f49fd0f2cc404bc3cbbc80e91457a3d41bb429a695243de4c61794155c
+    daily_budget_usd: 1.00
