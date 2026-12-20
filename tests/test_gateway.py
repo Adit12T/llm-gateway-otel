@@ -88,6 +88,16 @@ def test_fallback_on_500_and_timeout(h):
     assert {p.attributes["error.type"] for p in errors} == {"500", "timeout"}
 
 
+def test_fallback_when_the_body_stalls_after_the_headers(h):
+    """A provider that sends headers and then stalls must not hold the caller past timeout_s."""
+    for stream in (False, True):
+        response = h.chat(model="stalled", stream=stream)
+        assert response.status_code == 200
+        assert response.headers["x-gateway-target"] == "backup/ok-b"
+    stalled = [s for s in h.finished(SpanKind.CLIENT) if s.attributes.get("error.type")]
+    assert [s.attributes["error.type"] for s in stalled] == ["timeout", "timeout"]
+
+
 def test_fallback_on_429(h):
     assert h.chat(model="rate-limited").headers["x-gateway-target"] == "backup/ok-b"
 
@@ -145,7 +155,7 @@ def test_budget_blocks_after_the_limit(h):
 
 def test_models_lists_aliases(h):
     data = h.client.get("/v1/models", headers={"authorization": "Bearer test-client-key"}).json()["data"]
-    assert [m["id"] for m in data] == ["chat", "resilient", "rate-limited", "broken", "bad"]
+    assert [m["id"] for m in data] == ["chat", "resilient", "stalled", "rate-limited", "broken", "bad"]
 
 
 def test_content_capture_is_opt_in(monkeypatch):

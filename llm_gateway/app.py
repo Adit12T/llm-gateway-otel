@@ -142,6 +142,7 @@ class Gateway:
                 headers["authorization"] = f"Bearer {provider.api_key}"
             propagate.inject(headers, context=trace.set_span_in_context(attempt.span))
             upstream = self.http.build_request("POST", f"{provider.base_url}/chat/completions", json=payload, headers=headers)
+            deadline = time.monotonic() + route.timeout_s   # one budget for headers and body (first line, for a stream)
             try:
                 response = await asyncio.wait_for(self.http.send(upstream, stream=True), timeout=route.timeout_s)
             except asyncio.TimeoutError:
@@ -159,17 +160,32 @@ class Gateway:
                 failures.append({"target": f"{target.provider}/{target.model}", "error": f"HTTP {response.status_code}"})
                 continue
             if response.status_code >= 400:   # the request itself is wrong: another provider will not fix it
-                content = await response.aread()
+                try:
+                    content = await asyncio.wait_for(response.aread(), timeout=max(0.0, deadline - time.monotonic()))
+                except (asyncio.TimeoutError, httpx.HTTPError):
+                    content = b""
                 await response.aclose()
                 attempt.finish(str(response.status_code))
                 self._end(server, client, route.alias, number, response.status_code, 0.0, "client_error")
                 return Response(content, status_code=response.status_code, media_type=response.headers.get("content-type"))
 
             gw_headers = {"x-gateway-target": f"{target.provider}/{target.model}", "x-gateway-attempts": str(number)}
+            lines = response.aiter_lines() if stream else None
+            try:   # a provider can send headers at once and then stall: nothing has reached the caller yet
+                if stream:
+                    first = await asyncio.wait_for(anext(lines), timeout=max(0.0, deadline - time.monotonic()))
+                else:
+                    content = await asyncio.wait_for(response.aread(), timeout=max(0.0, deadline - time.monotonic()))
+            except (asyncio.TimeoutError, httpx.HTTPError, StopAsyncIteration) as exc:
+                await response.aclose()
+                kind = {asyncio.TimeoutError: "timeout", StopAsyncIteration: "empty_response"}.get(type(exc), type(exc).__name__)
+                attempt.finish(kind)
+                failures.append({"target": f"{target.provider}/{target.model}", "error": kind})
+                continue
             if stream:
-                return StreamingResponse(self._relay(response, attempt, server, client, route.alias, number, wants_usage),
+                return StreamingResponse(self._relay(response, attempt, server, client, route.alias, number, wants_usage,
+                                                     lines, first),
                                          media_type="text/event-stream", headers=gw_headers)
-            content = await response.aread()
             await response.aclose()
             try:
                 data = json.loads(content)
@@ -188,13 +204,19 @@ class Gateway:
         return error(502, "every target for this model failed", "upstream_error", attempts=failures)
 
     async def _relay(self, response: httpx.Response, attempt: Attempt, server, client: Client, alias: str,
-                     attempts: int, wants_usage: bool):
+                     attempts: int, wants_usage: bool, lines, first: str):
         first_chunk = None
         usage = meta = None
         reasons: list[str] = []
         error_type = None
+
+        async def all_lines():
+            yield first
+            async for rest in lines:
+                yield rest
+
         try:
-            async for line in response.aiter_lines():
+            async for line in all_lines():
                 if line.startswith("data:") and line[5:].strip() not in ("", "[DONE]"):
                     try:
                         chunk = json.loads(line[5:].strip())

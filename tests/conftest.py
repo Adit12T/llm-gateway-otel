@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 
 import httpx
 import pytest
@@ -37,6 +39,8 @@ def config_dict() -> dict:
             "resilient": {"timeout_s": 0.3, "targets": [{"provider": "primary", "model": "fail-500", "price": price},
                                                         {"provider": "primary", "model": "slow"},
                                                         {"provider": "backup", "model": "ok-b"}]},
+            "stalled": {"timeout_s": 0.3, "targets": [{"provider": "primary", "model": "stall-body"},
+                                                      {"provider": "backup", "model": "ok-b"}]},
             "rate-limited": {"targets": [{"provider": "primary", "model": "fail-429"}, {"provider": "backup", "model": "ok-b"}]},
             "broken": {"targets": [{"provider": "primary", "model": "fail-503"}, {"provider": "backup", "model": "fail-500"}]},
             "bad": {"targets": [{"provider": "primary", "model": "bad-400"}, {"provider": "backup", "model": "ok-b"}]},
@@ -46,6 +50,35 @@ def config_dict() -> dict:
             {"name": "poor-client", "key_sha256": sha(POOR_KEY), "daily_budget_usd": 0.00005},
         ],
     }
+
+
+class StallingBody(httpx.AsyncByteStream):
+    """A body that starts 2 seconds after the headers (a provider or proxy that stalls mid-response)."""
+
+    def __init__(self, data: bytes):
+        self.data = data
+
+    async def __aiter__(self):
+        await asyncio.sleep(2)
+        yield self.data
+
+
+class StallTransport(httpx.AsyncBaseTransport):
+    """The fake LLM, except that model "stall-body" sends its headers at once and its body late.
+    httpx.ASGITransport cannot do this: it returns only after the whole response is ready."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport):
+        self.inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content or b"{}")
+        if body.get("model") != "stall-body":
+            return await self.inner.handle_async_request(request)
+        if body.get("stream"):
+            data, ctype = b'data: {"choices":[{"index":0,"delta":{"content":"late"}}]}\n\ndata: [DONE]\n\n', "text/event-stream"
+        else:
+            data, ctype = json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": "late"}}]}).encode(), "application/json"
+        return httpx.Response(200, headers={"content-type": ctype}, stream=StallingBody(data))
 
 
 class Harness:
@@ -61,7 +94,7 @@ class Harness:
         self.metrics = InMemoryMetricReader()
         tel = Telemetry(tracer_provider, MeterProvider(metric_readers=[self.metrics]))
         self.budget = Budget()
-        http = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.llm.app()))
+        http = httpx.AsyncClient(transport=StallTransport(httpx.ASGITransport(app=self.llm.app())))
         self.client = TestClient(create_app(self.config, http=http, tel=tel, budget=self.budget))
 
     def chat(self, model="chat", key=KEY, headers=None, **body):
