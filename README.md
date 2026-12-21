@@ -95,7 +95,7 @@ Without an `OTEL_EXPORTER_OTLP_*ENDPOINT` the gateway runs, but nothing is expor
 | `providers.<name>.provider_name` | Value for `gen_ai.provider.name` (`openai`, `azure.ai.openai`, `ollama`, ...) |
 | `providers.<name>.api_key_env` | Environment variable that holds the provider key |
 | `models.<alias>.targets[]` | `provider`, `model`, optional `price: {input_per_mtok, output_per_mtok}` in USD |
-| `models.<alias>.timeout_s` | Seconds to wait for a response to start before the next target (default 60) |
+| `models.<alias>.timeout_s` | Seconds for one target before the next one is tried (default 60). It covers the whole response, or the first line of a stream, so a provider that sends headers and then stalls also falls back |
 | `clients[]` | `name`, `key_sha256`, optional `daily_budget_usd` |
 | `capture_content` | `true` records prompts and answers on spans (default `false`) |
 
@@ -119,7 +119,7 @@ python -m pytest -q
 
 | File | What it covers |
 |---|---|
-| `tests/test_gateway.py` | Keys, provider key and `traceparent` forwarding, every span attribute, parent/child spans and trace joining, metrics and buckets, fallback on 500 / 429 / timeout, no retry on 400, all targets failing, streaming (relay, usage, time to first chunk), budgets, content capture |
+| `tests/test_gateway.py` | Keys, provider key and `traceparent` forwarding, every span attribute, parent/child spans and trace joining, metrics and buckets, fallback on 500 / 429 / timeout / a body that stalls after the headers, no retry on 400, all targets failing, streaming (relay, usage, time to first chunk), budgets, content capture |
 | `tests/test_units.py` | Cost, daily budget reset, config validation, environment expansion |
 | `examples/smoke.sh` | The Docker stack end to end (CI job `stack`) |
 
