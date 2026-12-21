@@ -19,9 +19,10 @@ for i in 1 2 3; do
   out=$(curl -fs -D - "$GW/v1/chat/completions" -H "$AUTH" -H 'content-type: application/json' \
         -d '{"model":"triage","messages":[{"role":"user","content":"Classify claim exception X-001"}]}')
   echo "$out" | grep -qi 'x-gateway-target: backup/ok-local' || fail "triage did not fall back"
-  curl -fsN "$GW/v1/chat/completions" -H "$AUTH" -H 'content-type: application/json' \
-       -d '{"model":"drafting","stream":true,"messages":[{"role":"user","content":"Draft a carrier email"}]}' \
-       | grep -q '\[DONE\]' || fail "stream did not finish"
+  # Read the whole stream first: with pipefail, `curl | grep -q` fails when grep exits before curl is done.
+  stream=$(curl -sN -w '\nHTTP %{http_code}' "$GW/v1/chat/completions" -H "$AUTH" -H 'content-type: application/json' \
+       -d '{"model":"drafting","stream":true,"messages":[{"role":"user","content":"Draft a carrier email"}]}') || true
+  echo "$stream" | grep -q '\[DONE\]' || fail "stream did not finish: $(echo "$stream" | tail -c 400)"
 done
 code=$(curl -s -o /dev/null -w '%{http_code}' "$GW/v1/chat/completions" -H 'content-type: application/json' -d '{}')
 [ "$code" = 401 ] || fail "request without a key got $code"
