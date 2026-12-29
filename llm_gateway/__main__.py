@@ -36,6 +36,8 @@ def main(argv: list[str] | None = None) -> int:
         for name, provider in config.providers.items():
             if provider.api_key_env and not provider.api_key:
                 print(f"  warning: {provider.api_key_env} is not set (provider {name})")
+        if config.budget_db is None and any(c.daily_budget_usd is not None for c in config.clients):
+            print("  warning: budget_db is not set, so a restart resets the daily budgets")
         return 0
 
     import uvicorn

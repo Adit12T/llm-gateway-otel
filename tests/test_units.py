@@ -24,6 +24,46 @@ def test_budget_resets_each_day():
     assert budget.spent("c") == 0.0
 
 
+def test_budget_survives_a_restart(tmp_path):
+    path = tmp_path / "data" / "budgets.sqlite"
+    first = Budget(path=path)
+    first.add("c", 0.75)
+    first.close()
+    again = Budget(path=path)
+    assert again.spent("c") == 0.75 and again.spent("other") == 0.0
+    assert again.exceeded("c", 0.5)
+
+
+def test_two_gateways_share_one_budget(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    gateways = [Budget(path=tmp_path / "b.sqlite") for _ in range(2)]
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda n: gateways[n % 2].add("c", 0.25), range(200)))
+    assert [g.spent("c") for g in gateways] == [50.0, 50.0]
+
+
+def test_spend_counts_even_if_it_cannot_be_saved(tmp_path):
+    budget = Budget(path=tmp_path / "b.sqlite")
+    budget.add("c", 1.0)
+    budget._db.execute("pragma query_only = on")     # stands for a full or read-only disk
+    budget.add("c", 2.0)
+    assert budget.spent("c") == 3.0
+    budget._db.execute("pragma query_only = off")
+    budget.add("c", 4.0)
+    budget.close()
+    assert Budget(path=tmp_path / "b.sqlite").spent("c") == 7.0
+
+
+def test_old_days_are_removed(tmp_path):
+    old = Budget(path=tmp_path / "b.sqlite", today=lambda: date(2026, 1, 1))
+    old.add("c", 1.0)
+    old.close()
+    Budget(path=tmp_path / "b.sqlite", today=lambda: date(2026, 12, 10)).close()
+    again = Budget(path=tmp_path / "b.sqlite", today=lambda: date(2026, 1, 1))
+    assert again.spent("c") == 0.0
+
+
 def test_config_validation():
     config = parse_config(config_dict())
     assert config.client_for_key(KEY).name == "exception-desk"

@@ -96,7 +96,7 @@ class Gateway:
         self.config = config
         self.http = http or httpx.AsyncClient(timeout=httpx.Timeout(120, connect=5))
         self.tel = tel or T.Telemetry()
-        self.budget = budget or Budget()
+        self.budget = budget or Budget(path=config.budget_db)
 
     def authenticate(self, request: Request) -> Client | None:
         header = request.headers.get("authorization", "")

@@ -153,6 +153,23 @@ def test_budget_blocks_after_the_limit(h):
     assert usage["client"] == "poor-client" and usage["spent_today_usd"] > usage["daily_budget_usd"]
 
 
+def test_configured_budget_file_blocks_after_a_restart(tmp_path):
+    from starlette.testclient import TestClient
+
+    from llm_gateway.app import create_app
+    from llm_gateway.budget import Budget
+    from llm_gateway.config import parse_config
+    from tests.conftest import POOR_KEY, config_dict
+
+    config = parse_config({**config_dict(), "budget_db": str(tmp_path / "b.sqlite")})
+    spent = Budget(path=tmp_path / "b.sqlite")
+    spent.add("poor-client", 1.0)
+    spent.close()
+    response = TestClient(create_app(config)).post("/v1/chat/completions", headers={"authorization": f"Bearer {POOR_KEY}"},
+                                                   json={"model": "chat", "messages": []})
+    assert response.status_code == 429 and response.json()["error"]["spent_usd"] == 1.0
+
+
 def test_models_lists_aliases(h):
     data = h.client.get("/v1/models", headers={"authorization": "Bearer test-client-key"}).json()["data"]
     assert [m["id"] for m in data] == ["chat", "resilient", "stalled", "rate-limited", "broken", "bad"]
