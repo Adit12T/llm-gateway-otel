@@ -67,6 +67,7 @@ class Config:
     clients: list[Client]
     capture_content: bool = False
     service_name: str = "llm-gateway-otel"
+    budget_db: str | None = None            # None: spend is in memory and a restart resets it
     extra: dict = field(default_factory=dict)
 
     def client_for_key(self, key: str) -> Client | None:
@@ -148,4 +149,5 @@ def parse_config(raw: dict) -> Config:
 
     return Config(providers=providers, routes=routes, clients=clients,
                   capture_content=bool(raw.get("capture_content", False)),
-                  service_name=str(raw.get("service_name", "llm-gateway-otel")))
+                  service_name=str(raw.get("service_name", "llm-gateway-otel")),
+                  budget_db=str(raw["budget_db"]) if raw.get("budget_db") else None)

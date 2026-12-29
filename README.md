@@ -16,8 +16,8 @@ named after the [GenAI semantic conventions](https://github.com/open-telemetry/s
 
 | Check | Result |
 |---|---|
-| Test suite (`pytest`) | 19 tests, all pass; spans and metrics are checked with in-memory OpenTelemetry exporters |
-| Docker stack (`examples/smoke.sh`, CI job `stack`) | gateway + mock LLM + Jaeger + Prometheus + Grafana: fallbacks, streams and 401 checked; every dashboard metric present in Prometheus; spans with `gen_ai.*` attributes present in Jaeger; dashboard provisioned |
+| Test suite (`pytest`) | 25 tests, all pass; spans and metrics are checked with in-memory OpenTelemetry exporters |
+| Docker stack (`examples/smoke.sh`, CI job `stack`) | gateway + mock LLM + Jaeger + Prometheus + Grafana: fallbacks, streams and 401 checked; every dashboard metric present in Prometheus; spans with `gen_ai.*` attributes present in Jaeger; dashboard provisioned; the spend is the same after the gateway container is replaced |
 | Mutation check | removing the fallback fails 3 tests; dropping stream usage fails 1 test |
 
 The screenshots above come from that stack with the mock LLM, so the numbers are demo numbers.
@@ -28,7 +28,7 @@ The screenshots above come from that stack with the mock LLM, so the numbers are
 |---|---|
 | One endpoint, many providers | Clients ask for an alias (`triage`); the config maps it to an ordered list of provider + model targets |
 | Fallback | On a timeout, a connection error, or HTTP 408, 409, 429, 500, 502, 503, 504 the next target is tried. Other 4xx errors are returned at once, because another provider would get the same bad request. A stream falls back only before its first byte is sent |
-| Daily budgets | Each client has an optional USD limit per UTC day, from the prices you configure. Over the limit: HTTP 429 `budget_exceeded`. `GET /v1/usage` shows a client its own spend |
+| Daily budgets | Each client has an optional USD limit per UTC day, from the prices you configure. Over the limit: HTTP 429 `budget_exceeded`. `GET /v1/usage` shows a client its own spend. With `budget_db` the spend is in a SQLite file and survives a restart |
 | Traces | A SERVER span per request (`gateway <alias>`) and a CLIENT span per model call (`chat <model>`), joined to the caller's trace through `traceparent`, which is also passed on to the provider |
 | Metrics | `gen_ai.client.token.usage`, `gen_ai.client.operation.duration`, plus `gateway.cost.usd`, `gateway.requests`, `gateway.fallbacks` |
 | Privacy | Prompts and answers are not recorded unless `capture_content: true`. Provider keys come from environment variables; client keys are stored as SHA-256 hashes |
@@ -97,6 +97,7 @@ Without an `OTEL_EXPORTER_OTLP_*ENDPOINT` the gateway runs, but nothing is expor
 | `models.<alias>.targets[]` | `provider`, `model`, optional `price: {input_per_mtok, output_per_mtok}` in USD |
 | `models.<alias>.timeout_s` | Seconds for one target before the next one is tried (default 60). It covers the whole response, or the first line of a stream, so a provider that sends headers and then stalls also falls back |
 | `clients[]` | `name`, `key_sha256`, optional `daily_budget_usd` |
+| `budget_db` | SQLite file for the daily spend. Without it, a restart resets the budgets. Gateways on one machine can share the file |
 | `capture_content` | `true` records prompts and answers on spans (default `false`) |
 
 Costs are estimates from your configured prices, not from provider invoices.
@@ -119,7 +120,7 @@ python -m pytest -q
 
 | File | What it covers |
 |---|---|
-| `tests/test_gateway.py` | Keys, provider key and `traceparent` forwarding, every span attribute, parent/child spans and trace joining, metrics and buckets, fallback on 500 / 429 / timeout / a body that stalls after the headers, no retry on 400, all targets failing, streaming (relay, usage, time to first chunk), budgets, content capture |
+| `tests/test_gateway.py` | Keys, provider key and `traceparent` forwarding, every span attribute, parent/child spans and trace joining, metrics and buckets, fallback on 500 / 429 / timeout / a body that stalls after the headers, no retry on 400, all targets failing, streaming (relay, usage, time to first chunk), budgets (also after a restart), content capture |
 | `tests/test_units.py` | Cost, daily budget reset, config validation, environment expansion |
 | `examples/smoke.sh` | The Docker stack end to end (CI job `stack`) |
 
@@ -141,7 +142,8 @@ docs/images/     screenshots
 ## Limits
 
 - Chat completions only (no embeddings, Responses API or tool execution); tool-call fields pass through unchanged.
-- Budgets and spend are in memory for one gateway instance and reset when it restarts.
+- Gateways on different machines do not share budgets. SQLite needs a local disk, not a network share.
+- A stream that the client stops early has no usage data from the provider, so its cost is not counted.
 - A budget is checked before a request, so the request that crosses the limit is allowed to finish.
 - Jaeger 2.23 serves its query API as v3 only, which Grafana's Jaeger datasource does not use; traces are viewed in the Jaeger UI.
 

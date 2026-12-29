@@ -1,6 +1,7 @@
 # Copy to config.yaml and edit. This file holds no secret: provider keys come from environment
 # variables, client keys are stored as SHA-256 hashes (`llm-gateway hash-key`).
 service_name: llm-gateway-otel
+budget_db: data/budgets.sqlite   # daily spend per client; without it a restart resets the budgets
 capture_content: false        # true records prompts and answers on spans: only for data you may store
 
 providers:

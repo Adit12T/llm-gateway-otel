@@ -9,6 +9,8 @@ RUN pip install --no-cache-dir . && rm -rf /root/.cache
 COPY tests/__init__.py tests/fake_llm.py ./tests/
 COPY examples ./examples
 
+# A volume mounted here belongs to the gateway user, so budgets survive a new container.
+RUN mkdir /data && chown gateway /data
 USER gateway
 EXPOSE 8100
 HEALTHCHECK --interval=5s --timeout=3s --retries=10 \

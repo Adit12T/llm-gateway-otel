@@ -2,6 +2,7 @@
 # so the whole stack runs without an API key. The model name picks the mock's behaviour.
 service_name: llm-gateway-otel
 capture_content: false
+budget_db: ${BUDGET_DB:-data/budgets.sqlite}
 
 providers:
   primary:

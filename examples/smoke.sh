@@ -66,4 +66,11 @@ echo "   Jaeger UI: $JAEGER"
 echo "== Grafana dashboard"
 curl -fs "$GRAFANA/api/search?query=LLM%20gateway" | grep -q 'llm-gateway-otel' || fail "dashboard not provisioned"
 echo "   dashboard provisioned: $GRAFANA/d/llm-gateway-otel"
+echo "== Budgets survive a new container"
+spend() { curl -fs "$GW/v1/usage" -H "$AUTH" | python3 -c 'import json,sys; print(json.load(sys.stdin)["spent_today_usd"])'; }
+before=$(spend)
+docker compose up -d --force-recreate --no-deps --wait gateway >/dev/null 2>&1
+after=$(spend)
+[ "$before" = "$after" ] && [ "$after" != "0.0" ] && [ "$after" != "0" ] || fail "spend was $before before and $after after"
+echo "   spent today: $after USD, before and after"
 echo "Smoke test passed."
