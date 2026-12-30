@@ -4,9 +4,10 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 An OpenAI-compatible LLM gateway. Applications send `/v1/chat/completions` requests to one place, and the gateway
-routes them to a provider (OpenAI, Azure OpenAI, local Ollama, or any OpenAI-compatible server), falls back to the next
+routes them to a provider (OpenAI, Azure OpenAI, Amazon Bedrock, local Ollama, or any OpenAI-compatible server), falls back to the next
 provider when one fails, stops a client at its daily budget, and records every call as OpenTelemetry traces and metrics
 named after the [GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai).
+The traces can also go to [Langfuse](https://langfuse.com).
 
 ![Grafana dashboard: cost, requests, latency, tokens, fallbacks, errors](docs/images/grafana-dashboard.png)
 
@@ -16,8 +17,10 @@ named after the [GenAI semantic conventions](https://github.com/open-telemetry/s
 
 | Check | Result |
 |---|---|
-| Test suite (`pytest`) | 25 tests, all pass; spans and metrics are checked with in-memory OpenTelemetry exporters |
+| Test suite (`pytest`) | 41 tests, all pass; spans and metrics are checked with in-memory OpenTelemetry exporters |
 | Docker stack (`examples/smoke.sh`, CI job `stack`) | gateway + mock LLM + Jaeger + Prometheus + Grafana: fallbacks, streams and 401 checked; every dashboard metric present in Prometheus; spans with `gen_ai.*` attributes present in Jaeger; dashboard provisioned; the spend is the same after the gateway container is replaced |
+| Bedrock adapter | Tested against a mock of the Converse API, for JSON and binary event streams. Not run against a real AWS account |
+| Langfuse (`examples/langfuse-smoke.sh`, CI job `langfuse`) | a real Langfuse server receives the traces: model, tokens, cost, user and trace name are read back from its API; prompts are not in them |
 | Mutation check | removing the fallback fails 3 tests; dropping stream usage fails 1 test |
 
 The screenshots above come from that stack with the mock LLM, so the numbers are demo numbers.
@@ -27,7 +30,9 @@ The screenshots above come from that stack with the mock LLM, so the numbers are
 | Feature | Details |
 |---|---|
 | One endpoint, many providers | Clients ask for an alias (`triage`); the config maps it to an ordered list of provider + model targets |
-| Fallback | On a timeout, a connection error, or HTTP 408, 409, 429, 500, 502, 503, 504 the next target is tried. Other 4xx errors are returned at once, because another provider would get the same bad request. A stream falls back only before its first byte is sent |
+| Fallback | On a timeout, a connection error, or HTTP 408, 409, 424, 429, 500, 502, 503, 504 the next target is tried. Other 4xx errors are returned at once, because another provider would get the same bad request. A stream falls back only before its first byte is sent |
+| Amazon Bedrock | `type: bedrock` translates chat, streaming, tools, images and token usage to and from the Converse API. It uses a Bedrock API key and needs no AWS SDK |
+| Langfuse | Set `LANGFUSE_*` and each model call is a Langfuse generation with tokens, cost, client and route. It works next to any other OTLP target |
 | Daily budgets | Each client has an optional USD limit per UTC day, from the prices you configure. Over the limit: HTTP 429 `budget_exceeded`. `GET /v1/usage` shows a client its own spend. With `budget_db` the spend is in a SQLite file and survives a restart |
 | Traces | A SERVER span per request (`gateway <alias>`) and a CLIENT span per model call (`chat <model>`), joined to the caller's trace through `traceparent`, which is also passed on to the provider |
 | Metrics | `gen_ai.client.token.usage`, `gen_ai.client.operation.duration`, plus `gateway.cost.usd`, `gateway.requests`, `gateway.fallbacks` |
@@ -87,12 +92,63 @@ client.chat.completions.create(model="triage", messages=[{"role": "user", "conte
 Without an `OTEL_EXPORTER_OTLP_*ENDPOINT` the gateway runs, but nothing is exported. Standard `OTEL_*` variables
 (`OTEL_SERVICE_NAME`, `OTEL_METRIC_EXPORT_INTERVAL`, ...) work as usual.
 
+## Use it with Amazon Bedrock
+
+1. In the Amazon Bedrock console, make sure that your account can use the model.
+2. Create a Bedrock API key. Use a short-term key for tests.
+3. Set an AWS Budgets alert.
+4. Set the key and the model ID. Do not put the key in a file that Git tracks.
+
+   ```bash
+   export AWS_BEARER_TOKEN_BEDROCK=...
+   export BEDROCK_MODEL_ID=...        # model ID or inference profile ID from the console
+   ```
+
+5. In `examples/config.bedrock.yaml`, set the region in `base_url` and set the prices.
+6. Start the gateway.
+
+   ```bash
+   llm-gateway --config examples/config.bedrock.yaml serve --port 8100
+   ```
+
+7. Send a request.
+
+   ```bash
+   curl -s http://127.0.0.1:8100/v1/chat/completions -H 'authorization: Bearer demo-key' \
+     -H 'content-type: application/json' \
+     -d '{"model":"assistant","messages":[{"role":"user","content":"Say hello"}]}'
+   ```
+
+`demo-key` is public. Make your own client key before you open the port to other machines.
+
+## Send traces to Langfuse
+
+1. Create a Langfuse project and an API key.
+2. Set the variables. There is no default host, so traces go only to the region that you choose.
+
+   ```bash
+   export LANGFUSE_HOST=https://us.cloud.langfuse.com      # or your region, or your own server
+   export LANGFUSE_PROJECT_ID=...
+   export LANGFUSE_SECRET_KEY=...
+   ```
+
+3. Start the gateway and send a request. The trace shows in Langfuse after some seconds.
+
+| Variables | Authentication |
+|---|---|
+| `LANGFUSE_SECRET_KEY` + `LANGFUSE_PROJECT_ID` | Bearer, as in the current Langfuse documentation |
+| `LANGFUSE_SECRET_KEY` + `LANGFUSE_PUBLIC_KEY` | Basic |
+
+Langfuse gets traces only. Metrics go to the `OTEL_EXPORTER_OTLP_*` target. Prompts and answers stay out unless
+`capture_content` is `true`.
+
 ## Configuration
 
 | Key | Meaning |
 |---|---|
-| `providers.<name>.base_url` | OpenAI-compatible base URL (ends in `/v1`). `${VAR}` and `${VAR:-default}` are replaced from the environment |
-| `providers.<name>.provider_name` | Value for `gen_ai.provider.name` (`openai`, `azure.ai.openai`, `ollama`, ...) |
+| `providers.<name>.type` | `openai` (default: any OpenAI-compatible server) or `bedrock` |
+| `providers.<name>.base_url` | OpenAI-compatible base URL (ends in `/v1`), or `https://bedrock-runtime.<region>.amazonaws.com`. `${VAR}` and `${VAR:-default}` are replaced from the environment |
+| `providers.<name>.provider_name` | Value for `gen_ai.provider.name` (`openai`, `azure.ai.openai`, `ollama`, ...). Default: the provider's name, or `aws.bedrock` |
 | `providers.<name>.api_key_env` | Environment variable that holds the provider key |
 | `models.<alias>.targets[]` | `provider`, `model`, optional `price: {input_per_mtok, output_per_mtok}` in USD |
 | `models.<alias>.timeout_s` | Seconds for one target before the next one is tried (default 60). It covers the whole response, or the first line of a stream, so a provider that sends headers and then stalls also falls back |
@@ -121,15 +177,18 @@ python -m pytest -q
 | File | What it covers |
 |---|---|
 | `tests/test_gateway.py` | Keys, provider key and `traceparent` forwarding, every span attribute, parent/child spans and trace joining, metrics and buckets, fallback on 500 / 429 / timeout / a body that stalls after the headers, no retry on 400, all targets failing, streaming (relay, usage, time to first chunk), budgets (also after a restart), content capture |
-| `tests/test_units.py` | Cost, daily budget reset, config validation, environment expansion |
+| `tests/test_bedrock.py` | Requests, answers, streams, tools and images in both directions, event-stream checksums and splits, fallback on 424 and on errors inside a stream, unsupported requests, Langfuse attributes |
+| `tests/test_units.py` | Langfuse settings, cost, daily budget reset, config validation, environment expansion |
 | `examples/smoke.sh` | The Docker stack end to end (CI job `stack`) |
+| `examples/langfuse-smoke.sh` | Gateway to a real Langfuse server, both authentication modes (CI job `langfuse`) |
 
 ## Layout
 
 ```
 llm_gateway/
   app.py         endpoints, routing, fallback, streaming relay
-  telemetry.py   GenAI convention names, instruments, OTLP setup
+  bedrock.py     Converse API adapter and event-stream decoder
+  telemetry.py   GenAI convention names, instruments, OTLP and Langfuse setup
   config.py      config loading and validation
   budget.py      daily spend per client
   __main__.py    command line: serve, check, hash-key
@@ -142,6 +201,9 @@ docs/images/     screenshots
 ## Limits
 
 - Chat completions only (no embeddings, Responses API or tool execution); tool-call fields pass through unchanged.
+- Bedrock: API keys only (no SigV4 signing). `seed` and the penalties are dropped. A request with `response_format`, `n` > 1
+  or an image that is not a base64 data URL goes to the next target.
+- Cached input tokens are priced at the normal input price, so the estimate differs from the bill when prompt caching is on.
 - Gateways on different machines do not share budgets. SQLite needs a local disk, not a network share.
 - A stream that the client stops early has no usage data from the provider, so its cost is not counted.
 - A budget is checked before a request, so the request that crosses the limit is allowed to finish.

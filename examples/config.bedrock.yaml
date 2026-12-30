@@ -1,0 +1,23 @@
+# Amazon Bedrock through the Converse API. The key is a Bedrock API key in AWS_BEARER_TOKEN_BEDROCK.
+# BEDROCK_URL lets the smoke test point to the mock in tests/fake_bedrock.py.
+service_name: llm-gateway-otel
+capture_content: false
+
+providers:
+  bedrock:
+    type: bedrock
+    base_url: ${BEDROCK_URL:-https://bedrock-runtime.us-east-1.amazonaws.com}
+    api_key_env: AWS_BEARER_TOKEN_BEDROCK
+
+models:
+  assistant:
+    timeout_s: 30
+    targets:
+      - provider: bedrock
+        model: ${BEDROCK_MODEL_ID}       # a model ID or inference profile ID that your account can use
+        price: {input_per_mtok: 1.0, output_per_mtok: 5.0}   # example: set the prices from the AWS price list
+
+clients:
+  - name: exception-desk                 # demo key: "demo-key"
+    key_sha256: c48a01f49fd0f2cc404bc3cbbc80e91457a3d41bb429a695243de4c61794155c
+    daily_budget_usd: 1.00

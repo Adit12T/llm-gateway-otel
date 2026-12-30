@@ -24,6 +24,7 @@ class Provider:
     base_url: str               # OpenAI-compatible base URL, e.g. http://localhost:11434/v1
     provider_name: str          # value for gen_ai.provider.name, e.g. "openai", "ollama"
     api_key_env: str | None = None
+    type: str = "openai"        # "openai" (any OpenAI-compatible server) or "bedrock" (Converse API)
 
     @property
     def api_key(self) -> str | None:
@@ -111,9 +112,13 @@ def parse_config(raw: dict) -> Config:
         spec = spec or {}
         if not spec.get("base_url"):
             raise ConfigError(f"providers.{name}.base_url is required")
+        kind = str(spec.get("type", "openai"))
+        if kind not in ("openai", "bedrock"):
+            raise ConfigError(f"providers.{name}.type must be openai or bedrock")
+        default_name = "aws.bedrock" if kind == "bedrock" else name     # the GenAI conventions' name for Bedrock
         providers[name] = Provider(name=name, base_url=str(spec["base_url"]).rstrip("/"),
-                                   provider_name=str(spec.get("provider_name", name)),
-                                   api_key_env=spec.get("api_key_env"))
+                                   provider_name=str(spec.get("provider_name", default_name)),
+                                   api_key_env=spec.get("api_key_env"), type=kind)
     if not providers:
         raise ConfigError("at least one provider is required")
 

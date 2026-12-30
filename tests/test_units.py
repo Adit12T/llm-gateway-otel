@@ -96,3 +96,21 @@ def test_env_expansion(monkeypatch, tmp_path):
     path.write_text("providers: {p: {base_url: '${LLMGW_URL}'}}\nmodels: {m: {targets: [{provider: p, model: x}]}}\n"
                     f"clients: [{{name: c, key_sha256: {sha('k')}}}]\n")
     assert load_config(path).providers["p"].base_url == "http://mock:9100/v1"
+
+
+def test_langfuse_settings(monkeypatch):
+    from llm_gateway.telemetry import langfuse_from_env
+
+    for name in ("SECRET_KEY", "PUBLIC_KEY", "PROJECT_ID", "HOST"):
+        monkeypatch.delenv(f"LANGFUSE_{name}", raising=False)
+    assert langfuse_from_env() is None
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk")
+    assert langfuse_from_env() is None                     # no host: nothing is sent to a default region
+    monkeypatch.setenv("LANGFUSE_HOST", "http://lf.test/")
+    basic = langfuse_from_env()
+    assert basic["endpoint"] == "http://lf.test/api/public/otel/v1/traces"
+    assert basic["headers"]["Authorization"] == "Basic cGs6c2s="
+    monkeypatch.setenv("LANGFUSE_PROJECT_ID", "p1")
+    bearer = langfuse_from_env()["headers"]
+    assert bearer["Authorization"] == "Bearer sk" and bearer["langfuse-project-id"] == "p1"
