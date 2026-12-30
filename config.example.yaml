@@ -13,6 +13,10 @@ providers:
     base_url: https://YOUR-RESOURCE.openai.azure.com/openai/v1
     provider_name: azure.ai.openai
     api_key_env: AZURE_OPENAI_API_KEY
+  bedrock:                     # Amazon Bedrock Converse API; the model is a model ID or an inference profile ID
+    type: bedrock
+    base_url: https://bedrock-runtime.us-east-1.amazonaws.com
+    api_key_env: AWS_BEARER_TOKEN_BEDROCK
   ollama:                      # local models: data stays on the machine
     base_url: http://localhost:11434/v1
     provider_name: ollama

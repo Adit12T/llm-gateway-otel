@@ -14,11 +14,12 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route as Path
 
+from . import bedrock
 from . import telemetry as T
 from .budget import Budget
 from .config import Client, Config, Provider, Target
 
-RETRY_STATUS = {408, 409, 429, 500, 502, 503, 504}   # move to the next target on these
+RETRY_STATUS = {408, 409, 424, 429, 500, 502, 503, 504}   # move to the next target on these (424: Bedrock model error)
 
 
 def error(status: int, message: str, kind: str, **extra) -> JSONResponse:
@@ -28,7 +29,8 @@ def error(status: int, message: str, kind: str, **extra) -> JSONResponse:
 class Attempt:
     """One call to one target, with its CLIENT span."""
 
-    def __init__(self, gw: "Gateway", parent_ctx, target: Target, provider: Provider, body: dict, stream: bool):
+    def __init__(self, gw: "Gateway", parent_ctx, target: Target, provider: Provider, body: dict, stream: bool,
+                 labels: dict | None = None):
         self.gw, self.target, self.provider, self.stream = gw, target, provider, stream
         self.started = time.monotonic()
         host, port = provider.server
@@ -48,6 +50,7 @@ class Attempt:
         if gw.config.capture_content:
             attributes[T.INPUT_MESSAGES] = json.dumps(body.get("messages") or [], ensure_ascii=False)
         attributes[T.GW_TARGET] = f"{target.provider}/{target.model}"
+        attributes.update(labels or {})
         self.span = gw.tel.tracer.start_span(f"chat {target.model}", context=parent_ctx, kind=SpanKind.CLIENT, attributes=attributes)
         self.input_tokens = self.output_tokens = 0
         self.response_model: str | None = None
@@ -81,13 +84,18 @@ class Attempt:
             span.set_attribute(T.TIME_TO_FIRST_CHUNK, ttfc)
         if output is not None and self.gw.config.capture_content:
             span.set_attribute(T.OUTPUT_MESSAGES, output)
+        cost = self.target.cost(self.input_tokens, self.output_tokens) if not error_type else 0.0
+        if cost:
+            span.set_attribute(T.GW_COST, cost)
+            if self.gw.tel.langfuse:
+                span.set_attribute(T.LF_COST, json.dumps({"total": cost}))
         if error_type:
             span.set_attribute(T.ERROR_TYPE, error_type)
             span.set_status(Status(StatusCode.ERROR, error_type))
             metric_attrs[T.ERROR_TYPE] = error_type
         self.gw.tel.duration.record(time.monotonic() - self.started, metric_attrs)
         span.end()
-        return self.target.cost(self.input_tokens, self.output_tokens) if not error_type else 0.0
+        return cost
 
 
 class Gateway:
@@ -123,8 +131,10 @@ class Gateway:
         stream = bool(body.get("stream"))
         wants_usage = bool((body.get("stream_options") or {}).get("include_usage"))
         parent = propagate.extract(request.headers)   # joins the caller's trace when it sends traceparent
+        # Langfuse filters on each observation, so the trace name and user go on every span
+        labels = {T.LF_TRACE_NAME: f"gateway {route.alias}", T.LF_USER: client.name} if self.tel.langfuse else {}
         server = self.tel.tracer.start_span(f"gateway {route.alias}", context=parent, kind=SpanKind.SERVER,
-                                            attributes={T.GW_CLIENT: client.name, T.GW_ROUTE: route.alias,
+                                            attributes={**labels, T.GW_CLIENT: client.name, T.GW_ROUTE: route.alias,
                                                         "http.request.method": "POST", "url.path": "/v1/chat/completions"})
         ctx = trace.set_span_in_context(server)
         failures: list[dict] = []
@@ -133,15 +143,25 @@ class Gateway:
             provider = self.config.providers[target.provider]
             if number > 1:
                 self.tel.fallbacks.add(1, {T.GW_ROUTE: route.alias, T.GW_TARGET: f"{target.provider}/{target.model}"})
+            is_bedrock = provider.type == "bedrock"
             payload = {**body, "model": target.model}
             if stream:
                 payload["stream_options"] = {**(body.get("stream_options") or {}), "include_usage": True}
-            attempt = Attempt(self, ctx, target, provider, body, stream)
+            attempt = Attempt(self, ctx, target, provider, body, stream, labels)
+            endpoint = f"{provider.base_url}/chat/completions"
+            if is_bedrock:
+                endpoint = bedrock.url(provider.base_url, target.model, stream)
+                try:
+                    payload = bedrock.to_converse(body)
+                except bedrock.Unsupported as exc:
+                    attempt.finish("unsupported_request")
+                    failures.append({"target": f"{target.provider}/{target.model}", "error": f"unsupported: {exc}"})
+                    continue
             headers = {"content-type": "application/json"}
             if provider.api_key:
                 headers["authorization"] = f"Bearer {provider.api_key}"
             propagate.inject(headers, context=trace.set_span_in_context(attempt.span))
-            upstream = self.http.build_request("POST", f"{provider.base_url}/chat/completions", json=payload, headers=headers)
+            upstream = self.http.build_request("POST", endpoint, json=payload, headers=headers)
             deadline = time.monotonic() + route.timeout_s   # one budget for headers and body (first line, for a stream)
             try:
                 response = await asyncio.wait_for(self.http.send(upstream, stream=True), timeout=route.timeout_s)
@@ -165,12 +185,16 @@ class Gateway:
                 except (asyncio.TimeoutError, httpx.HTTPError):
                     content = b""
                 await response.aclose()
+                if is_bedrock:
+                    content = bedrock.error_body(content)
                 attempt.finish(str(response.status_code))
                 self._end(server, client, route.alias, number, response.status_code, 0.0, "client_error")
                 return Response(content, status_code=response.status_code, media_type=response.headers.get("content-type"))
 
             gw_headers = {"x-gateway-target": f"{target.provider}/{target.model}", "x-gateway-attempts": str(number)}
-            lines = response.aiter_lines() if stream else None
+            lines = None
+            if stream:
+                lines = bedrock.sse_lines(response, target.model) if is_bedrock else response.aiter_lines()
             try:   # a provider can send headers at once and then stall: nothing has reached the caller yet
                 if stream:
                     first = await asyncio.wait_for(anext(lines), timeout=max(0.0, deadline - time.monotonic()))
@@ -178,7 +202,8 @@ class Gateway:
                     content = await asyncio.wait_for(response.aread(), timeout=max(0.0, deadline - time.monotonic()))
             except (asyncio.TimeoutError, httpx.HTTPError, StopAsyncIteration) as exc:
                 await response.aclose()
-                kind = {asyncio.TimeoutError: "timeout", StopAsyncIteration: "empty_response"}.get(type(exc), type(exc).__name__)
+                kind = {asyncio.TimeoutError: "timeout", StopAsyncIteration: "empty_response"}.get(
+                    type(exc), getattr(exc, "error_type", type(exc).__name__))
                 attempt.finish(kind)
                 failures.append({"target": f"{target.provider}/{target.model}", "error": kind})
                 continue
@@ -189,7 +214,9 @@ class Gateway:
             await response.aclose()
             try:
                 data = json.loads(content)
-            except json.JSONDecodeError:
+                if is_bedrock:
+                    data = bedrock.from_converse(data, target.model, response.headers.get("x-amzn-requestid"))
+            except (ValueError, KeyError, TypeError, AttributeError):
                 attempt.finish("invalid_response")
                 failures.append({"target": f"{target.provider}/{target.model}", "error": "invalid_response"})
                 continue
@@ -200,6 +227,9 @@ class Gateway:
             self._end(server, client, route.alias, number, 200, cost, "ok")
             return JSONResponse(data, headers={**gw_headers, "x-gateway-cost-usd": f"{cost:.6f}"})
 
+        if all(f["error"].startswith("unsupported: ") for f in failures):    # the request is the problem, not a provider
+            self._end(server, client, route.alias, len(route.targets), 400, 0.0, "client_error")
+            return error(400, "no target of this model supports the request", "invalid_request_error", attempts=failures)
         self._end(server, client, route.alias, len(route.targets), 502, 0.0, "all_targets_failed")
         return error(502, "every target for this model failed", "upstream_error", attempts=failures)
 
@@ -234,7 +264,7 @@ class Gateway:
                                 continue   # the gateway asked for usage; the caller did not
                 yield (line + "\n").encode("utf-8")
         except (httpx.HTTPError, asyncio.CancelledError) as exc:
-            error_type = "cancelled" if isinstance(exc, asyncio.CancelledError) else type(exc).__name__
+            error_type = "cancelled" if isinstance(exc, asyncio.CancelledError) else getattr(exc, "error_type", type(exc).__name__)
             raise
         finally:
             await response.aclose()

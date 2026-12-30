@@ -8,6 +8,7 @@ conventions moves inference metrics to new names; when you upgrade, change them 
 
 from __future__ import annotations
 
+import base64
 import logging
 import os
 
@@ -56,6 +57,11 @@ GW_FALLBACK = "gateway.fallback"
 GW_COST = "gateway.cost.usd"
 GW_TARGET = "gateway.target"
 
+# Langfuse attributes, set only when the Langfuse exporter is on. Tokens and model come from gen_ai.*.
+LF_TRACE_NAME = "langfuse.trace.name"
+LF_USER = "langfuse.user.id"
+LF_COST = "langfuse.observation.cost_details"
+
 # Histogram buckets. Duration: as listed for gen_ai.client.operation.duration in the conventions'
 # gen-ai-metrics.md. Tokens: powers of 4, as in earlier versions of the conventions.
 TOKEN_BUCKETS = [1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864]
@@ -63,7 +69,8 @@ DURATION_BUCKETS = [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60]
 
 
 class Telemetry:
-    def __init__(self, tracer_provider=None, meter_provider=None):
+    def __init__(self, tracer_provider=None, meter_provider=None, langfuse: bool = False):
+        self.langfuse = langfuse
         tracer_provider = tracer_provider or trace.get_tracer_provider()
         meter_provider = meter_provider or metrics.get_meter_provider()
         self.tracer = tracer_provider.get_tracer("llm-gateway-otel", __version__)
@@ -79,11 +86,35 @@ class Telemetry:
         self.fallbacks = meter.create_counter("gateway.fallbacks", unit="{fallback}", description="Moves to the next target after a failure")
 
 
+def langfuse_from_env() -> dict | None:
+    """Traces endpoint and headers for Langfuse, or None when it is not configured.
+
+    LANGFUSE_SECRET_KEY with LANGFUSE_PROJECT_ID uses bearer authentication; with LANGFUSE_PUBLIC_KEY it uses
+    basic authentication. LANGFUSE_HOST is the region or the self-hosted URL."""
+    secret = os.environ.get("LANGFUSE_SECRET_KEY")
+    project, public = os.environ.get("LANGFUSE_PROJECT_ID"), os.environ.get("LANGFUSE_PUBLIC_KEY")
+    if not secret:
+        return None
+    host = os.environ.get("LANGFUSE_HOST")
+    if not host or not (project or public):     # no default host: traces must not go to a region nobody chose
+        log.warning("Langfuse is off: set LANGFUSE_HOST and LANGFUSE_PROJECT_ID (or LANGFUSE_PUBLIC_KEY).")
+        return None
+    headers = {"x-langfuse-ingestion-version": "4"}
+    if project:
+        headers |= {"Authorization": f"Bearer {secret}", "langfuse-project-id": project}
+    else:
+        headers["Authorization"] = "Basic " + base64.b64encode(f"{public}:{secret}".encode()).decode()
+    return {"endpoint": f"{host.rstrip('/')}/api/public/otel/v1/traces", "headers": headers}
+
+
 def setup_from_env(service_name: str) -> Telemetry:
-    """Export over OTLP/HTTP when an OTEL_EXPORTER_OTLP_* endpoint is set; otherwise telemetry is a no-op."""
+    """Export over OTLP/HTTP when an OTEL_EXPORTER_OTLP_* endpoint is set, and send traces to Langfuse when
+    LANGFUSE_* is set (both can be on). Otherwise telemetry is a no-op."""
     endpoints = ("OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
-    if not any(os.environ.get(name) for name in endpoints):
-        log.warning("No OTEL_EXPORTER_OTLP_*ENDPOINT set: traces and metrics are not exported.")
+    otlp = any(os.environ.get(name) for name in endpoints)
+    langfuse = langfuse_from_env()
+    if not otlp and not langfuse:
+        log.warning("No OTEL_EXPORTER_OTLP_*ENDPOINT or LANGFUSE_* set: traces and metrics are not exported.")
         return Telemetry()
 
     from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
@@ -97,8 +128,12 @@ def setup_from_env(service_name: str) -> Telemetry:
     resource = Resource.create({"service.name": os.environ.get("OTEL_SERVICE_NAME", service_name),
                                 "service.version": __version__})
     tracer_provider = TracerProvider(resource=resource)
-    tracer_provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
-    meter_provider = MeterProvider(resource=resource, metric_readers=[PeriodicExportingMetricReader(OTLPMetricExporter())])
+    if otlp:
+        tracer_provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+    if langfuse:
+        tracer_provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(**langfuse)))
+    readers = [PeriodicExportingMetricReader(OTLPMetricExporter())] if otlp else []    # Langfuse takes traces, not metrics
+    meter_provider = MeterProvider(resource=resource, metric_readers=readers)
     trace.set_tracer_provider(tracer_provider)
     metrics.set_meter_provider(meter_provider)
-    return Telemetry(tracer_provider, meter_provider)
+    return Telemetry(tracer_provider, meter_provider, langfuse=bool(langfuse))
